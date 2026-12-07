@@ -7,13 +7,17 @@ import com.snapsync.core.Manifest;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -101,6 +105,12 @@ public final class SnapshotSyncer {
         Path gameDir = gameDir();
         String base = "http://" + pending.host() + ":" + pending.port();
 
+        // Filtering happens before anything is downloaded or hashed. Skipping only at install
+        // time would leave the "unchanged" test below permanently false for those paths, so
+        // every single update would re-download the whole config folder.
+        boolean ignoreConfig = SyncPreferences.ignoresConfig(
+                SyncPreferences.keyFor(pending.host(), pending.port()));
+
         // --- 1. work out what is missing or different -------------------------
         Map<String, String> local = LocalState.expectedHashes();
         Map<String, String> blobsToFetch = new ConcurrentHashMap<>();
@@ -112,6 +122,10 @@ public final class SnapshotSyncer {
 
             if (!isAllowed(path)) {
                 SnapshotSync.LOGGER.warn("Manifest entry rejected by client policy: {}", path);
+                continue;
+            }
+
+            if (SyncPreferences.isIgnored(path, ignoreConfig)) {
                 continue;
             }
 
@@ -133,8 +147,10 @@ public final class SnapshotSyncer {
             }
         }
 
-        SnapshotSync.LOGGER.info("Sync: {} entries, {} unique blob(s) to download",
-                toInstall.size(), blobsToFetch.size());
+        SnapshotSync.LOGGER.info("Sync: {} entries{} , {} unique blob(s) to download",
+                toInstall.size(),
+                ignoreConfig ? " (config/ left alone by player choice)" : "",
+                blobsToFetch.size());
 
         // --- 2. download blobs in parallel ------------------------------------
         Path blobCache = Path.of(SnapshotSync.CACHE, "blobs");
@@ -149,7 +165,11 @@ public final class SnapshotSyncer {
         // staged and installed by a helper script after the process exits. Everything else is
         // an ordinary file and is written immediately.
         int installed = 0;
+        List<String> incomplete = new ArrayList<>();
+        List<String> removedNow = new ArrayList<>();
+        Set<String> deferredRemovals = new LinkedHashSet<>();
         Map<String, Path> deferred = new LinkedHashMap<>();
+        Set<String> desired = manifest.files().keySet();
 
         for (Map.Entry<String, String> e : toInstall) {
             String path = e.getKey();
@@ -164,6 +184,7 @@ public final class SnapshotSyncer {
 
             if (!Files.isRegularFile(cached)) {
                 SnapshotSync.LOGGER.warn("Blob {} missing from cache; skipping {}", sha, path);
+                incomplete.add(path);
                 continue;
             }
 
@@ -177,26 +198,156 @@ public final class SnapshotSyncer {
             installed++;
         }
 
+        // --- 3b. remove files this snapshot no longer publishes -----------------
+        // A renamed jar would otherwise sit beside its replacement. FancyModLoader keeps only
+        // one jar per mod id and picks it by version, falling back to file-name order when the
+        // versions are equal - so a stale file can silently win and the client then runs code
+        // the server does not have.
+        for (String stale : staleFiles(gameDir, desired, ignoreConfig)) {
+            if (DeferredApplier.needsDeferral(stale)) {
+                deferredRemovals.add(stale);
+                continue;
+            }
+
+            Path target = gameDir.resolve(stale).normalize();
+            try {
+                Files.deleteIfExists(target);
+                removedNow.add(stale);
+            } catch (IOException ex) {
+                // A file we cannot delete is not a reason to fail the whole sync.
+                SnapshotSync.LOGGER.warn("Could not remove obsolete file {}", stale, ex);
+            }
+        }
+
         int staged = 0;
-        if (!deferred.isEmpty()) {
-            staged = DeferredApplier.stage(deferred, gameDir);
+        if (!deferred.isEmpty() || !deferredRemovals.isEmpty()) {
+            // Only blobs that made it into the cache are staged, so this cannot silently
+            // drop a jar - anything missing was already counted in {@code incomplete}.
+            staged = DeferredApplier.stage(deferred, deferredRemovals, gameDir);
         }
 
         // --- 4. record what we applied ---------------------------------------
-        LocalState.save(manifest);
+        // Record the server manifest only when every file really is in place. Claiming files we
+        // could not obtain would make the next join compare two identical root hashes, report
+        // "up to date", and leave the player permanently short of mods - which is exactly how a
+        // single undownloadable file became a disconnect.
+        //
+        // The ignored paths are dropped from what we record, so a later join recomputes the
+        // same trimmed hash on both sides and does not report a phantom update. The files
+        // themselves are untouched on disk: re-enabling config updates simply makes the next
+        // sync see a mismatch and download them again.
+        if (incomplete.isEmpty()) {
+            LocalState.save(effectiveManifest(manifest, ignoreConfig));
+        } else {
+            SnapshotSync.LOGGER.warn(
+                    "Sync incomplete: {} file(s) could not be applied; not recording the snapshot "
+                            + "so the next attempt retries them: {}",
+                    incomplete.size(), incomplete);
+        }
 
         SnapshotSync.LOGGER.info(
-                "Sync complete: {} file(s) installed now, {} jar(s) staged for install after exit, root now {}",
-                installed, staged, manifest.rootHash());
+                "Sync complete: {} file(s) installed now, {} jar(s) staged for install after exit, "
+                        + "{} file(s) removed now, {} file(s) queued for removal after exit, "
+                        + "{} file(s) missing, root now {}",
+                installed, staged, removedNow.size(), deferredRemovals.size(),
+                incomplete.size(), manifest.rootHash());
 
-        if (staged > 0) {
+        if (!incomplete.isEmpty()) {
+            message("snapsync.chat.sync_incomplete", installed, incomplete.size());
+        } else if (staged > 0) {
             message("snapsync.chat.applied_now", installed, staged);
             message("snapsync.chat.quit_normally");
         } else if (installed > 0) {
             message("snapsync.chat.applied_only", installed);
+        } else if (!removedNow.isEmpty() || !deferredRemovals.isEmpty()) {
+            message("snapsync.chat.removed_only",
+                    removedNow.size() + deferredRemovals.size());
         } else {
             message("snapsync.chat.up_to_date");
         }
+
+        if (ignoreConfig) {
+            message("snapsync.chat.config_skipped");
+        }
+    }
+
+    /**
+     * {@code manifest} with the ignored paths removed, for recording what was actually applied.
+     *
+     * <p>The snapshot id and creation time are preserved: they identify the server's snapshot,
+     * and only the file set is trimmed to reflect the client's choice.
+     */
+    private static Manifest effectiveManifest(Manifest manifest, boolean ignoreConfig) {
+        if (!ignoreConfig) {
+            return manifest;
+        }
+
+        Map<String, String> kept = new java.util.TreeMap<>();
+        for (Map.Entry<String, String> e : manifest.files().entrySet()) {
+            if (!SyncPreferences.isIgnored(e.getKey(), true)) {
+                kept.put(e.getKey(), e.getValue());
+            }
+        }
+        return new Manifest(manifest.snapshotId(), manifest.createdAt(), kept);
+    }
+
+    /**
+     * Files this client previously received from a server but which the current snapshot no
+     * longer publishes.
+     *
+     * <h2>Why the previous manifest, and not a directory scan</h2>
+     * The applied manifest is the only record of what <i>we</i> put on disk. Scanning the
+     * folder instead would sweep up files the player installed by hand, a different server's
+     * mods, or a pack's own bundled jars - none of which this mod has any business deleting.
+     * So a removal candidate must satisfy all of:
+     * <ul>
+     *   <li>it is in the last manifest we applied,</li>
+     *   <li>it is <b>not</b> in the new one,</li>
+     *   <li>its content still hashes to what we wrote (the player did not edit it),</li>
+     *   <li>and its name is still inside a folder the server is allowed to control.</li>
+     * </ul>
+     */
+    private static List<String> staleFiles(Path gameDir, Set<String> desired, boolean ignoreConfig) {
+        List<String> stale = new ArrayList<>();
+        Manifest previous = LocalState.load();
+        if (previous == null) {
+            return stale;
+        }
+
+        for (Map.Entry<String, String> e : previous.files().entrySet()) {
+            String path = e.getKey();
+            if (desired.contains(path) || !isAllowed(path)) {
+                continue;
+            }
+
+            // The player asked us to stay out of config/. Removing a file there because the
+            // server dropped it is still touching config/, so it is skipped along with the
+            // updates - the two halves of "leave my config alone" must not disagree.
+            if (SyncPreferences.isIgnored(path, ignoreConfig)) {
+                continue;
+            }
+
+            Path target = gameDir.resolve(path).normalize();
+            if (!target.startsWith(gameDir.normalize()) || !Files.isRegularFile(target)) {
+                continue;
+            }
+
+            try {
+                // Edited by the player? Then it is theirs now, not ours - leave it alone.
+                if (!e.getValue().equals(Hashing.sha256Hex(target))) {
+                    SnapshotSync.LOGGER.info(
+                            "Keeping {}: modified locally, not removing", path);
+                    continue;
+                }
+            } catch (Exception ex) {
+                SnapshotSync.LOGGER.warn("Could not hash {} while checking for removal", path, ex);
+                continue;
+            }
+
+            stale.add(path);
+        }
+
+        return stale;
     }
 
     private static void fetchBlobs(String base, Map<String, String> blobs, Path cache) throws Exception {
@@ -228,14 +379,29 @@ public final class SnapshotSyncer {
                 }));
             }
 
+            // One broken blob must not cancel the whole update: report it and let the install
+            // step skip just that file. Aborting here means the player gets nothing at all -
+            // and is then disconnected for missing the very mods we failed to install.
+            List<String> failed = new ArrayList<>();
             for (Future<?> f : futures) {
-                f.get();
+                try {
+                    f.get();
+                } catch (ExecutionException e) {
+                    Throwable cause = e.getCause() != null ? e.getCause() : e;
+                    failed.add(cause.toString());
+                    SnapshotSync.LOGGER.warn("Blob download failed: {}", cause.toString());
+                }
+            }
+
+            if (!failed.isEmpty()) {
+                SnapshotSync.LOGGER.warn("Fetched {}/{} blob(s), {} failed",
+                        ok.get(), blobs.size(), failed.size());
+            } else {
+                SnapshotSync.LOGGER.info("Fetched {}/{} blob(s)", ok.get(), blobs.size());
             }
         } finally {
             pool.shutdownNow();
         }
-
-        SnapshotSync.LOGGER.info("Fetched {}/{} blob(s)", ok.get(), blobs.size());
     }
 
     /**

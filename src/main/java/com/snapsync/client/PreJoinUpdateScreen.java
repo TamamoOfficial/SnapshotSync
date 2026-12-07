@@ -46,9 +46,22 @@ public class PreJoinUpdateScreen extends Screen {
     private int toDownload;
     private long downloadBytes;
 
+    /**
+     * Whether this update leaves {@code config/} alone.
+     *
+     * <p>Seeded from the stored per-server preference when the screen opens, and written back
+     * only when the download actually starts - so a player who opens the screen, looks, and
+     * closes it has not silently changed what future updates will do.
+     */
+    private boolean ignoreConfig;
+
+    /** How many entries of the offered snapshot are config files, for the button label. */
+    private int configFileCount;
+
     private Button primaryButton;
     private Button closeButton;
     private Button portButton;
+    private Button configButton;
 
     public PreJoinUpdateScreen(ServerData server) {
         super(Component.translatable("snapsync.screen.title"));
@@ -57,6 +70,10 @@ public class PreJoinUpdateScreen extends Screen {
         this.port = ManifestFetcher.guessPort(server == null ? "" : server.ip);
         this.status = Component.translatable("snapsync.update.checking",
                 this.host + ":" + this.port).getString();
+        // Default is to update config: that keeps behaviour identical to a full sync, which is
+        // what a first-time player expects and what most servers rely on.
+        this.ignoreConfig = SyncPreferences.ignoresConfig(
+                SyncPreferences.keyFor(this.host, this.port));
     }
 
     // ------------------------------------------------------------------ layout
@@ -95,7 +112,14 @@ public class PreJoinUpdateScreen extends Screen {
 
     /** Top edge of the button area, used to bound the scrollable-looking text region. */
     private int buttonBlockTop() {
-        int rows = step == Step.RESULT ? 3 : 1;
+        // RESULT has up to four rows now (install / config / port / close), and the config row
+        // only exists when there is something to install that includes config files.
+        int rows;
+        if (step == Step.RESULT) {
+            rows = (error == null && toDownload > 0 && configFileCount > 0) ? 4 : 3;
+        } else {
+            rows = 1;
+        }
         return bottomRow(rows - 1) - 8;
     }
 
@@ -104,6 +128,7 @@ public class PreJoinUpdateScreen extends Screen {
 
         switch (step) {
             case RESULT -> {
+                // Four rows now: install, config toggle, port, close.
                 boolean hasWork = error == null && toDownload > 0;
 
                 primaryButton = Button.builder(
@@ -117,8 +142,27 @@ public class PreJoinUpdateScreen extends Screen {
                                         recheck();
                                     }
                                 })
-                        .bounds(cx - 110, bottomRow(2), 220, 20).build();
+                        .bounds(cx - 110, bottomRow(3), 220, 20).build();
                 addRenderableWidget(primaryButton);
+
+                if (hasWork && configFileCount > 0) {
+                    configButton = Button.builder(
+                                    Component.translatable(ignoreConfig
+                                            ? "snapsync.update.config.skip_on"
+                                            : "snapsync.update.config.skip_off", configFileCount),
+                                    b -> {
+                                        ignoreConfig = !ignoreConfig;
+                                        // Recompute: the file list and count both depend on it.
+                                        computeDifferences(LocalState.load());
+                                        refreshStatus();
+                                        this.rebuildWidgets();
+                                    })
+                            .bounds(cx - 110, bottomRow(2), 220, 20)
+                            .tooltip(net.minecraft.client.gui.components.Tooltip.create(
+                                    Component.translatable("snapsync.update.config.tooltip")))
+                            .build();
+                    addRenderableWidget(configButton);
+                }
 
                 portButton = Button.builder(
                                 Component.translatable("snapsync.update.port", port),
@@ -143,6 +187,15 @@ public class PreJoinUpdateScreen extends Screen {
                         .bounds(cx - 110, bottomRow(0), 220, 20).build();
                 addRenderableWidget(closeButton);
             }
+        }
+    }
+
+    /** Keeps the one-line status in step with what the config toggle currently says. */
+    private void refreshStatus() {
+        if (toDownload > 0) {
+            status = Component.translatable("snapsync.update.found", toDownload).getString();
+        } else {
+            status = Component.translatable("snapsync.update.up_to_date").getString();
         }
     }
 
@@ -176,7 +229,7 @@ public class PreJoinUpdateScreen extends Screen {
 
                 computeDifferences(local);
                 step = Step.RESULT;
-                status = Component.translatable("snapsync.update.found", toDownload).getString();
+                refreshStatus();
                 this.rebuildWidgets();
             });
         }, "SnapshotSync-Check");
@@ -184,8 +237,18 @@ public class PreJoinUpdateScreen extends Screen {
         t.start();
     }
 
+    /**
+     * True when there is nothing this client would apply.
+     *
+     * <p>Both sides are filtered the same way the sync itself filters them. Comparing the raw
+     * manifest against a trimmed one would report an update on every join for a player who
+     * opted out of config updates - the exact phantom-update loop this indirection avoids.
+     */
     private boolean erroneousLocal(Manifest remote, String localRoot) {
-        return remote.rootHash().equals(localRoot);
+        if (localRoot.isEmpty()) {
+            return false;
+        }
+        return SyncPreferences.effectiveRoot(remote, ignoreConfig).equals(localRoot);
     }
 
     /** Which files the server has that we do not (or have different). */
@@ -193,9 +256,19 @@ public class PreJoinUpdateScreen extends Screen {
         Map<String, String> have = local == null ? Map.of() : local.files();
         List<String> changed = new ArrayList<>();
 
+        configFileCount = 0;
         for (Map.Entry<String, String> e : remote.files().entrySet()) {
+            boolean isConfig = SyncPreferences.isIgnored(e.getKey(), true);
+            if (isConfig) {
+                configFileCount++;
+            }
+
             if (!e.getValue().equals(have.get(e.getKey()))) {
-                changed.add(e.getKey());
+                // Listed (and counted) only when it will actually be fetched, so the number on
+                // screen matches the number of files that will change.
+                if (!isConfig || !ignoreConfig) {
+                    changed.add(e.getKey());
+                }
             }
         }
 
@@ -210,6 +283,16 @@ public class PreJoinUpdateScreen extends Screen {
     // ---------------------------------------------------------------- download
 
     private void beginDownload() {
+        // Persist only now: the player has actually committed to this download, so the toggle
+        // reflects a decision rather than something they flipped while browsing.
+        try {
+            SyncPreferences.setIgnoresConfig(
+                    SyncPreferences.keyFor(host, port), ignoreConfig);
+        } catch (java.io.IOException e) {
+            // Losing the preference is harmless; the download itself must still proceed.
+            SnapshotSync.LOGGER.warn("Could not save config preference", e);
+        }
+
         step = Step.WORKING;
         status = Component.translatable("snapsync.update.downloading").getString();
         this.rebuildWidgets();
@@ -231,8 +314,11 @@ public class PreJoinUpdateScreen extends Screen {
             this.minecraft.execute(() -> {
                 step = Step.DONE;
                 Manifest local = LocalState.load();
+                // Compare against what this client was supposed to apply, not against the raw
+                // server manifest: when config is skipped those two are different by design.
                 boolean upToDate = local != null && remote != null
-                        && local.rootHash().equals(remote.rootHash());
+                        && local.rootHash().equals(
+                                SyncPreferences.effectiveRoot(remote, ignoreConfig));
                 status = Component.translatable(upToDate
                         ? "snapsync.update.done"
                         : "snapsync.update.incomplete").getString();

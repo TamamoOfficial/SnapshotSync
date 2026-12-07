@@ -37,6 +37,10 @@ public class Applier {
     private static final long MAX_WAIT_MS = 6L * 60 * 60 * 1000; // 6 hours
     private static final long POLL_MS = 250;
 
+    /** One line of the plan: either install {@code source} over {@code target}, or delete it. */
+    record Op(boolean remove, String source, String target) {
+    }
+
     public static void main(String[] args) {
         if (args.length < 2) {
             return;
@@ -66,7 +70,7 @@ public class Applier {
 
         log(logFile, "game process gone, installing");
 
-        List<String[]> plan = readPlan(planFile, logFile);
+        List<Op> plan = readPlan(planFile, logFile);
         if (plan.isEmpty()) {
             log(logFile, "nothing to install");
             return;
@@ -75,16 +79,24 @@ public class Applier {
         int ok = 0;
         int failed = 0;
 
-        for (String[] pair : plan) {
-            String from = pair[0];
-            String to = pair[1];
-            String name = Path.of(to).getFileName().toString();
+        // Installs first, deletions second. A renamed jar is staged as "write new" plus
+        // "delete old", and removing the old file first would leave a window where neither
+        // exists - if the write then failed, the player would have no mod at all.
+        for (Op op : plan) {
+            if (op.remove()) {
+                continue;
+            }
 
-            Path source = Path.of(from);
-            Path target = Path.of(to);
-            Path backup = Path.of(to + ".snapsync-old");
+            String name = Path.of(op.target()).getFileName().toString();
+            Path source = Path.of(op.source());
+            Path target = Path.of(op.target());
+            Path backup = Path.of(op.target() + ".snapsync-old");
 
             if (!Files.isRegularFile(source)) {
+                // A staged file that never arrived is an install that did not happen, so it
+                // must block removals below - otherwise a rename would delete the old jar
+                // and leave nothing behind.
+                failed++;
                 log(logFile, "SKIP " + name + " (staged file missing)");
                 continue;
             }
@@ -115,6 +127,36 @@ public class Applier {
                     }
                 } catch (IOException restoreError) {
                     log(logFile, "could not restore " + name + ": " + restoreError.getMessage());
+                }
+            }
+        }
+
+        // Obsolete files the server no longer publishes: a renamed jar would otherwise sit
+        // next to its replacement, and FancyModLoader silently keeps whichever one it happens
+        // to pick - which is not necessarily the one the server actually runs.
+        //
+        // Removals are all-or-nothing with the installs above: if any install failed, nothing
+        // is deleted. A rename arrives as "install the new path" plus "delete the old path",
+        // so deleting on a failed install would leave the player with no mod at all - a stale
+        // file is a much smaller problem than a missing one.
+        if (failed > 0) {
+            log(logFile, "skipping " + countRemovals(plan)
+                    + " removal(s): an install failed, keeping every existing file");
+        } else {
+            for (Op op : plan) {
+                if (!op.remove()) {
+                    continue;
+                }
+
+                Path target = Path.of(op.target());
+                String name = target.getFileName().toString();
+
+                try {
+                    Files.deleteIfExists(target);
+                    log(logFile, "REMOVED " + name);
+                } catch (IOException e) {
+                    failed++;
+                    log(logFile, "FAILED to remove " + name + ": " + e.getMessage());
                 }
             }
         }
@@ -156,8 +198,17 @@ public class Applier {
         return false;
     }
 
-    private static List<String[]> readPlan(Path planFile, Path logFile) {
-        List<String[]> plan = new ArrayList<>();
+    /**
+     * Reads the plan file.
+     *
+     * <p>Two line shapes:
+     * <pre>
+     *   &lt;staged&gt;|&lt;target&gt;          install staged file over target
+     *   DELETE|&lt;target&gt;            remove target once the game has exited
+     * </pre>
+     */
+    private static List<Op> readPlan(Path planFile, Path logFile) {
+        List<Op> plan = new ArrayList<>();
         try {
             for (String line : Files.readAllLines(planFile, StandardCharsets.UTF_8)) {
                 String trimmed = line.trim();
@@ -173,6 +224,15 @@ public class Applier {
                 String from = trimmed.substring(0, bar).trim();
                 String to = trimmed.substring(bar + 1).trim();
 
+                if (DELETE_MARKER.equals(from)) {
+                    if (looksLikePath(to)) {
+                        plan.add(new Op(true, "", to));
+                    } else {
+                        log(logFile, "ignoring non-path delete line: " + trimmed);
+                    }
+                    continue;
+                }
+
                 // Only real file paths count. This guards against reading a human-readable
                 // summary by mistake - which is exactly what happened when the summary file
                 // was named PLAN.txt and collided with plan.txt on a case-insensitive
@@ -182,13 +242,21 @@ public class Applier {
                     continue;
                 }
 
-                plan.add(new String[]{from, to});
+                plan.add(new Op(false, from, to));
             }
         } catch (IOException e) {
             log(logFile, "could not read plan: " + e.getMessage());
         }
         return plan;
     }
+
+    /** How many plan lines are removals, for one log line. */
+    private static long countRemovals(List<Op> plan) {
+        return plan.stream().filter(Op::remove).count();
+    }
+
+    /** Prefix marking a plan line as a deletion rather than an install. */
+    private static final String DELETE_MARKER = "DELETE";
 
     /** A plan entry must be an absolute Windows or POSIX path. */
     private static boolean looksLikePath(String value) {

@@ -118,9 +118,26 @@ public final class DeferredApplier {
      * Copies deferred files into the pending folder and writes the install plan.
      *
      * @param newFiles relative path -> already-downloaded blob file
+     * @param gameDir  the game root, so nothing can escape it
      * @return number of files staged
      */
     public static int stage(Map<String, Path> newFiles, Path gameDir) throws IOException {
+        return stage(newFiles, java.util.Set.of(), gameDir);
+    }
+
+    /**
+     * Stages replacements and removals into one plan.
+     *
+     * <p>Removals are files the server no longer publishes - typically the previous name of a
+     * jar that has been renamed. They cannot be deleted while the game holds them open, so
+     * they ride the same "install after exit" plan as ordinary jars.
+     *
+     * @param newFiles relative path -> already-downloaded blob file
+     * @param removals relative paths that must disappear from the game directory
+     * @return number of files staged
+     */
+    public static int stage(Map<String, Path> newFiles, java.util.Set<String> removals, Path gameDir)
+            throws IOException {
         Path pending = pendingDir();
         Files.createDirectories(pending);
 
@@ -155,6 +172,17 @@ public final class DeferredApplier {
 
             planLines.add(stagedFile.toAbsolutePath() + "|" + target.toAbsolutePath());
             staged++;
+        }
+
+        // Only jars need deferral, but a removal is cheap and always correct after exit, so
+        // they are appended unconditionally rather than filtered per extension.
+        for (String relative : removals) {
+            Path target = gameDir.resolve(relative).normalize();
+            if (!target.startsWith(gameDir.normalize())) {
+                SnapshotSync.LOGGER.warn("Refusing to remove outside game dir: {}", relative);
+                continue;
+            }
+            planLines.add("DELETE|" + target.toAbsolutePath());
         }
 
         if (planLines.isEmpty()) {

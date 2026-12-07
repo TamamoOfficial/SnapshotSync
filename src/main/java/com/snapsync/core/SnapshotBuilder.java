@@ -221,6 +221,26 @@ public final class SnapshotBuilder {
 
                 String sha;
                 try {
+                    // Empty files are deliberately never published. An older client (<= 2.0.0)
+                    // determines a blob's size before downloading it, and every probe path
+                    // treats "0 bytes" as "unknown": HEAD reports Content-Length: 0, which the
+                    // old code rejects as falsy, and the ranged fallback gets a 416 whose
+                    // Content-Range it cannot read. The client then aborts the entire update,
+                    // so one stray empty file in config/ stops every old client from ever
+                    // reaching the new version - which is exactly the upgrade path we need.
+                    //
+                    // Skipping is safe: the server still runs with the file, and a client that
+                    // does not have it is in the same state as a fresh install, where the mod
+                    // that owns it recreates its default. The warning names the file so an
+                    // accidental empty config can be fixed at the source.
+                    if (Files.size(file) == 0) {
+                        SnapshotSync.LOGGER.warn(
+                                "Not publishing empty file {} - an empty blob cannot be downloaded "
+                                        + "by clients older than 2.0.1; give it content if it must "
+                                        + "be distributed", path);
+                        continue;
+                    }
+
                     sha = cache != null ? cache.hashOf(path, file) : Hashing.sha256Hex(file);
                 } catch (IOException e) {
                     SnapshotSync.LOGGER.warn("Skipping unreadable file {}", file, e);

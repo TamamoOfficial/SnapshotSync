@@ -34,6 +34,9 @@ public final class ParallelDownloader {
     /** Below this size, splitting costs more round-trips than it saves. */
     private static final long MIN_CHUNK_BYTES = 128 * 1024;
 
+    /** {@code HttpURLConnection} has no constant for 416. */
+    private static final int HTTP_RANGE_NOT_SATISFIABLE = 416;
+
     private final String baseUrl;
     private final int parallelism;
     private final long chunkSize;
@@ -52,8 +55,10 @@ public final class ParallelDownloader {
     public void fetch(String sha256, long expectedSize, Path destination) throws Exception {
         String url = baseUrl + "/" + blobPathOf(sha256);
 
-        long size = expectedSize > 0 ? expectedSize : probeSize(url);
-        if (size <= 0) {
+        // A blob may legitimately be empty: an empty config file on the server still has to
+        // be published and installed. Only a negative size means the probe really failed.
+        long size = expectedSize >= 0 ? expectedSize : probeSize(url);
+        if (size < 0) {
             throw new IOException("Could not determine size of blob " + sha256);
         }
 
@@ -65,13 +70,16 @@ public final class ParallelDownloader {
             raf.setLength(size);
         }
 
-        List<long[]> ranges = planRanges(size);
+        // Nothing to transfer for an empty blob, and planRanges(0) would produce [0,-1].
+        if (size > 0) {
+            List<long[]> ranges = planRanges(size);
 
-        if (ranges.size() == 1 || parallelism == 1) {
-            // Single range: no need to pay for a thread.
-            downloadRange(url, tmp, ranges.get(0)[0], ranges.get(0)[1], null);
-        } else {
-            runParallel(url, tmp, ranges, size);
+            if (ranges.size() == 1 || parallelism == 1) {
+                // Single range: no need to pay for a thread.
+                downloadRange(url, tmp, ranges.get(0)[0], ranges.get(0)[1], null);
+            } else {
+                runParallel(url, tmp, ranges, size);
+            }
         }
 
         // Content-address verify before we let the file loose on the filesystem.
@@ -197,6 +205,10 @@ public final class ParallelDownloader {
      * <p>HEAD is tried first, but not all servers send {@code Content-Length} on HEAD (the JDK's
      * own HttpServer did not, which made ranged downloads fail). The fallback asks for the first
      * byte and reads the total from {@code Content-Range}.
+     *
+     * <p>A size of <b>0</b> is a valid answer, not a failure: an empty file on the server is
+     * published as a zero-length blob. That is why this returns 0 rather than refusing it - and
+     * why the caller must treat only <b>-1</b> as "unknown".
      */
     private long probeSize(String url) throws IOException {
         HttpURLConnection head = null;
@@ -208,10 +220,15 @@ public final class ParallelDownloader {
             head.connect();
 
             if (head.getResponseCode() == HttpURLConnection.HTTP_OK) {
+                // getContentLengthLong() is -1 when the header is genuinely absent, 0 when the
+                // file is empty; both must be told apart from "the server did not tell us".
                 long length = head.getContentLengthLong();
-                if (length > 0) {
+                if (length >= 0) {
                     return length;
                 }
+            } else if (head.getResponseCode() == HttpURLConnection.HTTP_NOT_FOUND) {
+                // The manifest points at a blob the server does not have: no probe can fix that.
+                return -1;
             }
         } catch (IOException e) {
             SnapshotSync.LOGGER.debug("HEAD probe failed for {}, falling back", url, e);
@@ -222,6 +239,9 @@ public final class ParallelDownloader {
         }
 
         // Fallback: a one-byte ranged GET exposes the full size in Content-Range.
+        //
+        // Note the 416 case: for an empty blob the server answers "416 Range Not Satisfiable"
+        // with "Content-Range: bytes */0", which is a perfectly good size - just not a body.
         HttpURLConnection ranged = null;
         try {
             ranged = (HttpURLConnection) URI.create(url).toURL().openConnection();
@@ -231,7 +251,8 @@ public final class ParallelDownloader {
             ranged.connect();
 
             int code = ranged.getResponseCode();
-            if (code == HttpURLConnection.HTTP_PARTIAL || code == HttpURLConnection.HTTP_OK) {
+            if (code == HttpURLConnection.HTTP_PARTIAL || code == HttpURLConnection.HTTP_OK
+                    || code == HTTP_RANGE_NOT_SATISFIABLE) {
                 String contentRange = ranged.getHeaderField("Content-Range");
                 if (contentRange != null) {
                     int slash = contentRange.lastIndexOf('/');
@@ -244,7 +265,7 @@ public final class ParallelDownloader {
                     }
                 }
                 long length = ranged.getContentLengthLong();
-                if (code == HttpURLConnection.HTTP_OK && length > 0) {
+                if (code == HttpURLConnection.HTTP_OK && length >= 0) {
                     return length;
                 }
             }
